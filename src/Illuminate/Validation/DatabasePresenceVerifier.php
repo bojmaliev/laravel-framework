@@ -7,6 +7,7 @@ use Illuminate\Database\ConnectionResolverInterface;
 use Illuminate\Database\Query\Expression;
 use Illuminate\Database\Query\Grammars\SQLiteGrammar;
 
+use function count;
 use function is_bool;
 use function is_int;
 use function is_null;
@@ -47,15 +48,7 @@ class DatabasePresenceVerifier implements DatabasePresenceVerifierInterface
      */
     public function getCount($collection, $column, $value, $excludeId = null, $idColumn = null, array $extra = [])
     {
-        $query = $this->table($collection);
-
-        $query->where($this->prepareColumn($query, $column), '=', $this->prepareValue($value));
-
-        if (! is_null($excludeId) && $excludeId !== 'NULL') {
-            $query->where($idColumn ?: 'id', '<>', $excludeId);
-        }
-
-        return $this->addConditions($query, $extra)->count();
+        return $this->valueQuery($collection, $column, $value, $excludeId, $idColumn, $extra)->count();
     }
 
     /**
@@ -77,7 +70,7 @@ class DatabasePresenceVerifier implements DatabasePresenceVerifierInterface
     }
 
     /**
-     * Determine which of the given values exist in a collection using a single query.
+     * Determine which of the given values exist in a collection, checking up to 100 values per query.
      *
      * The database compares each value on its own, so that its collation and type
      * conversion rules apply to every value just as they do for a single lookup.
@@ -85,29 +78,62 @@ class DatabasePresenceVerifier implements DatabasePresenceVerifierInterface
      * @param  string  $collection
      * @param  string  $column
      * @param  array<int, int|string>  $values
+     * @param  int|string|null  $excludeId
+     * @param  string|null  $idColumn
      * @return array<int|string, bool>
      */
-    public function getExistence($collection, $column, array $values, array $extra = [])
+    public function getExistence($collection, $column, array $values, $excludeId = null, $idColumn = null, array $extra = [])
     {
-        $values = array_values($values);
-
-        $query = $this->db->connection($this->connection)->query()->useWritePdo();
-
-        foreach ($values as $index => $value) {
-            $exists = $this->table($collection)->selectRaw('1');
-
-            $exists->where($this->prepareColumn($exists, $column), '=', $this->prepareValue($value));
-
-            $this->addConditions($exists, $extra);
-
-            $query->selectRaw(
-                "case when exists ({$exists->toSql()}) then 1 else 0 end as result_{$index}", $exists->getBindings()
-            );
+        if ($values === []) {
+            return [];
         }
 
-        $results = array_values((array) $query->get()->first());
+        $queries = array_map(
+            fn ($value) => $this->valueQuery($collection, $column, $value, $excludeId, $idColumn, $extra)->selectRaw('1'), $values
+        );
+
+        // SQL Server allows 2,100 bindings per query, which long "where in" conditions could exceed.
+        $size = max(1, min(100, intdiv(2000, count($queries[0]->getBindings()))));
+
+        $results = [];
+
+        foreach (array_chunk($queries, $size) as $chunk) {
+            $query = $this->db->connection($this->connection)->query()->useWritePdo();
+
+            foreach ($chunk as $index => $exists) {
+                $query->selectRaw(
+                    "case when exists ({$exists->toSql()}) then 1 else 0 end as result_{$index}", $exists->getBindings()
+                );
+            }
+
+            array_push($results, ...array_values((array) $query->get()->first()));
+        }
 
         return array_combine($values, array_map(boolval(...), $results));
+    }
+
+    /**
+     * Get a query for the objects in a collection having the given value.
+     *
+     * @param  string  $collection
+     * @param  string  $column
+     * @param  mixed  $value
+     * @param  int|string|null  $excludeId
+     * @param  string|null  $idColumn
+     * @param  array  $extra
+     * @return \Illuminate\Database\Query\Builder
+     */
+    protected function valueQuery($collection, $column, $value, $excludeId, $idColumn, $extra)
+    {
+        $query = $this->table($collection);
+
+        $query->where($this->prepareColumn($query, $column), '=', $this->prepareValue($value));
+
+        if (! is_null($excludeId) && $excludeId !== 'NULL') {
+            $query->where($idColumn ?: 'id', '<>', $excludeId);
+        }
+
+        return $this->addConditions($query, $extra);
     }
 
     /**

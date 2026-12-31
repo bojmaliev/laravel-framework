@@ -97,7 +97,6 @@ final class ValidationExistsTest extends DatabaseTestCase
         $rules = [
             [fn () => null, 'exists:users,first_name'],
             ['required_with:foo', 'exists:users,first_name'],
-            [Rule::exists('users', 'first_name')->where(fn ($query) => $query->whereNotNull('uuid'))],
         ];
 
         foreach ($rules as $rule) {
@@ -106,10 +105,63 @@ final class ValidationExistsTest extends DatabaseTestCase
             $this->assertCount(2, $this->queriesDuring(fn () => $validator->passes()));
             $this->assertSame(['names.1'], $validator->errors()->keys());
         }
+    }
 
-        $validator = $this->getValidator(['names' => ['Taylor', 'John']], ['names.*' => 'exists:users,first_name']);
+    public function testExistsChecksEachWildcardAttributeWithTheSameRuleTogether(): void
+    {
+        $validator = $this->getValidator(
+            ['a' => ['x' => 'John', 'y' => 'Taylor'], 'b' => ['Jim', 'Abigail']],
+            ['a.*' => 'exists:users,first_name', 'b.*' => 'exists:users,first_name']
+        );
 
-        $this->assertCount(1, $this->queriesDuring(fn () => $validator->stopOnFirstFailure()->passes()));
+        $this->assertCount(2, $this->queriesDuring(fn () => $validator->passes()));
+        $this->assertSame(['a.y', 'b.1'], $validator->errors()->keys());
+    }
+
+    public function testUniqueChecksWildcardValuesTogether(): void
+    {
+        $data = ['names' => ['John', 'Taylor', 'Jim']];
+
+        $rules = [
+            ['unique:users,first_name', ['names.0', 'names.2']],
+            ['unique:users,first_name,1', ['names.2']],
+            [[Rule::unique('users', 'first_name')->ignore(1)->whereNot('uuid', 'b')], []],
+        ];
+
+        foreach ($rules as [$rule, $errors]) {
+            $validator = $this->getValidator($data, ['names.*' => $rule]);
+
+            $this->assertCount(1, $this->queriesDuring(fn () => $validator->passes()));
+            $this->assertSame($errors, $validator->errors()->keys());
+        }
+    }
+
+    public function testExistsChecksWildcardValuesTogetherAfterEmailRuleObjects(): void
+    {
+        DB::table('users')->insert(['uuid' => 'c', 'first_name' => 'john@example.com']);
+
+        $validator = $this->getValidator(
+            ['emails' => ['john@example.com', 'invalid', 'jim@example.com']],
+            ['emails.*' => [Rule::email(), 'exists:users,first_name']]
+        );
+
+        $queries = $this->queriesDuring(fn () => $validator->passes());
+
+        $this->assertCount(1, $queries);
+        $this->assertSame(['john@example.com', 'jim@example.com'], $queries[0]['bindings']);
+        $this->assertSame(['emails.1', 'emails.2'], $validator->errors()->keys());
+    }
+
+    public function testExistsLimitsBindingsWhenCheckingWildcardValuesTogether(): void
+    {
+        $names = ['John', 'Taylor', 'Jim'];
+
+        $validator = $this->getValidator(['names' => $names], [
+            'names.*' => Rule::exists('users', 'first_name')->whereIn('uuid', ['a', ...array_map(strval(...), range(1, 900))]),
+        ]);
+
+        $this->assertCount(2, $this->queriesDuring(fn () => $validator->passes()));
+        $this->assertSame(['names.1', 'names.2'], $validator->errors()->keys());
     }
 
     protected function queriesDuring(callable $callback): array

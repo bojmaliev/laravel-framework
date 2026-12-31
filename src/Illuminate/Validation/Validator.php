@@ -155,7 +155,7 @@ class Validator implements ValidatorContract
     protected $inArrayValueGroups = [];
 
     /**
-     * The cached results of batched "exists" queries.
+     * The cached results of batched "exists" and "unique" queries.
      *
      * @var array<string, array<int|string, bool>>
      */
@@ -225,28 +225,13 @@ class Validator implements ValidatorContract
     public $replacers = [];
 
     /**
-     * The validation rules that may precede a batched "exists" rule.
+     * The validation rules that may precede a batched "exists" or "unique" rule.
      *
      * @var string[]
      */
     protected $batchableRules = [
-        'Bail',
-        'Between',
-        'Distinct',
-        'Email',
-        'Integer',
-        'Lowercase',
-        'Max',
-        'Min',
-        'Nullable',
-        'Numeric',
-        'Regex',
-        'Required',
-        'Size',
-        'Sometimes',
-        'String',
-        'Ulid',
-        'Uuid',
+        'Bail', 'Between', 'Distinct', 'Email', 'Integer', 'Max', 'Min', 'Nullable',
+        'Numeric', 'Regex', 'Required', 'Size', 'Sometimes', 'String', 'Ulid', 'Uuid',
     ];
 
     /**

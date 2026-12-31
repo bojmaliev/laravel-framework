@@ -24,6 +24,7 @@ use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Str;
 use Illuminate\Validation\DatabasePresenceVerifier;
 use Illuminate\Validation\FakeDnsGetRecordWrapper;
+use Illuminate\Validation\Rules\Email;
 use Illuminate\Validation\Rules\Exists;
 use Illuminate\Validation\Rules\Unique;
 use Illuminate\Validation\ValidationData;
@@ -1430,140 +1431,95 @@ trait ValidatesAttributes
             return true;
         }
 
-        $exists = $this->existsInBatch($connection, $table, $column, $attribute, $value, $parameters);
+        $extra = $this->currentRule instanceof Exists
+            ? $this->currentRule->queryConditions()
+            : $this->getExtraConditions(array_values(array_slice($parameters, 2)));
 
-        if (! is_null($exists)) {
-            return $exists;
-        }
-
-        return $this->getExistCount(
+        return $this->existsAmongWildcardValues(
+            $attribute, $value, $parameters, $connection, $table, $column, $extra
+        ) ?? $this->getExistCount(
             $connection, $table, $column, $value, $parameters
         ) >= $expected;
     }
 
     /**
-     * Determine if a wildcard attribute's value exists by checking the values that follow it in the same query.
+     * Determine if a wildcard attribute's value exists by looking up all of the attribute's values at once.
      *
-     * @param  string|null  $connection
-     * @param  string  $table
-     * @param  string  $column
+     * Null is returned when the value has to be looked up on its own.
+     *
      * @param  string  $attribute
      * @param  mixed  $value
      * @param  array<int, int|string>  $parameters
+     * @param  string|null  $connection
+     * @param  string  $table
+     * @param  string  $column
+     * @param  array  $extra
+     * @param  int|string|null  $excludeId
+     * @param  string|null  $idColumn
      * @return bool|null
      */
-    protected function existsInBatch($connection, $table, $column, $attribute, $value, $parameters)
+    protected function existsAmongWildcardValues($attribute, $value, $parameters, $connection, $table, $column, $extra, $excludeId = null, $idColumn = null)
     {
+        if ((! is_string($value) && ! is_int($value)) ||
+            $column !== ($parameters[1] ?? null) ||
+            is_null($this->presenceVerifier) ||
+            $this->presenceVerifier::class !== DatabasePresenceVerifier::class) {
+            return null;
+        }
+
         $rule = $this->currentRule;
 
-        // Query callbacks may do anything to the query, so those are run for one value at a time.
-        if ((! is_string($value) && ! is_int($value)) ||
-            (! is_string($rule) && (! $rule instanceof Exists || $rule->queryCallbacks())) ||
-            ! isset($parameters[1]) || $parameters[1] === 'NULL' ||
-            $this->stopOnFirstFailure) {
-            return null;
-        }
+        $key = serialize([
+            $this->getPrimaryAttribute($attribute), is_object($rule) ? spl_object_id($rule) : $rule, $parameters,
+        ]);
 
-        $key = ($rule instanceof Exists ? spl_object_id($rule) : '').serialize($parameters);
+        $this->existsResults[$key] ??= $this->getPresenceVerifier($connection)->getExistence(
+            $table, $column, $this->getWildcardValuesToLookUp($attribute), $excludeId, $idColumn, $extra
+        );
 
-        if (isset($this->existsResults[$key][$value])) {
-            return $this->existsResults[$key][$value];
-        }
-
-        // Custom verifiers may decide for themselves how a single value is looked up.
-        if (is_null($this->presenceVerifier) ||
-            $this->presenceVerifier::class !== DatabasePresenceVerifier::class ||
-            is_null($previousRules = $this->getRulesToCheckBeforeBatching($attribute))) {
-            return null;
-        }
-
-        $values = $this->getValuesForExistsBatch($attribute, $previousRules, $this->existsResults[$key] ?? []);
-
-        if (count($values) < 2) {
-            return null;
-        }
-
-        $extra = $rule instanceof Exists
-            ? $rule->queryConditions()
-            : $this->getExtraConditions(array_values(array_slice($parameters, 2)));
-
-        $this->existsResults[$key] = ($this->existsResults[$key] ?? []) +
-            $this->getPresenceVerifier($connection)->getExistence($table, $column, $values, $extra);
-
-        return $this->existsResults[$key][$value];
+        return $this->existsResults[$key][$value] ?? null;
     }
 
     /**
-     * Get the rules a value must pass before it may be included in a batched "exists" query.
+     * Get the values of a wildcard attribute that pass the rules before the current rule.
      *
-     * Null is returned when a previous rule can not safely be evaluated ahead of time.
-     *
-     * @param  string  $attribute
-     * @return array|null
-     */
-    protected function getRulesToCheckBeforeBatching($attribute)
-    {
-        $rules = [];
-
-        foreach ($this->rules[$attribute] ?? [] as $rule) {
-            if ($rule === $this->currentRule) {
-                return $rules;
-            }
-
-            [$rule, $parameters] = ValidationRuleParser::parse($rule);
-
-            if (! in_array($rule, $this->batchableRules, true)) {
-                return null;
-            }
-
-            // DNS and spoof checks are slow and do not affect whether a value is safe to query.
-            if ($rule === 'Email') {
-                $parameters = array_values(array_diff($parameters, ['dns', 'spoof']));
-
-                if (array_diff($parameters, ['rfc', 'strict', 'filter', 'filter_unicode'])) {
-                    return null;
-                }
-            }
-
-            $rules[] = [$rule, $parameters];
-        }
-
-        return null;
-    }
-
-    /**
-     * Get the unchecked values of the given wildcard attribute and the attributes that follow it.
+     * A value of the wrong type could otherwise make the database reject the whole query.
      *
      * @param  string  $attribute
-     * @param  array  $previousRules
-     * @param  array  $checked
      * @return array<int, int|string>
      */
-    protected function getValuesForExistsBatch($attribute, $previousRules, $checked)
+    protected function getWildcardValuesToLookUp($attribute)
     {
-        $attributes = $this->implicitAttributes[$this->getPrimaryAttribute($attribute)] ?? [];
+        $rules = $this->rules[$attribute] ?? [];
 
-        if (($offset = array_search($attribute, $attributes, true)) === false) {
-            return [];
+        $previousRules = array_map(
+            fn ($rule) => $rule instanceof Email ? ['Email', []] : ValidationRuleParser::parse($rule),
+            array_slice($rules, 0, (int) array_search($this->currentRule, $rules, true))
+        );
+
+        // Only rules that depend on nothing but the value itself can be checked ahead of time.
+        foreach ($previousRules as [$rule]) {
+            if (! in_array($rule, $this->batchableRules, true)) {
+                return [];
+            }
         }
 
         $values = [];
 
-        for ($i = $offset, $total = count($attributes); $i < $total && count($values) < 100; $i++) {
-            if (($this->rules[$attributes[$i]] ?? null) !== $this->rules[$attribute]) {
+        foreach ($this->implicitAttributes[$this->getPrimaryAttribute($attribute)] ?? [] as $sibling) {
+            if (($this->rules[$sibling] ?? null) !== $rules) {
                 break;
             }
 
-            $value = $this->getValue($attributes[$i]);
+            $value = $this->getValue($sibling);
 
-            if ((! is_string($value) && ! is_int($value)) ||
-                trim((string) $value) === '' ||
-                isset($values[$value]) || isset($checked[$value])) {
+            if ((! is_string($value) && ! is_int($value)) || trim((string) $value) === '') {
                 continue;
             }
 
             foreach ($previousRules as [$rule, $parameters]) {
-                if (! $this->{"validate{$rule}"}($attributes[$i], $value, $parameters, $this)) {
+                // Email options such as "dns" are slow and are left to the "email" rule itself.
+                if (! $this->{"validate{$rule}"}($sibling, $value, $rule === 'Email' ? [] : $parameters, $this)) {
                     continue 2;
                 }
             }
@@ -1637,9 +1593,13 @@ trait ValidatesAttributes
             ? $this->currentRule->queryConditions()
             : $this->getUniqueExtra($parameters);
 
-        return $verifier->getCount(
+        $exists = $this->existsAmongWildcardValues(
+            $attribute, $value, $parameters, $connection, $table, $column, $extra, $id, $idColumn
+        );
+
+        return ! ($exists ?? $verifier->getCount(
             $table, $column, $value, $id, $idColumn, $extra
-        ) === 0;
+        ) > 0);
     }
 
     /**
