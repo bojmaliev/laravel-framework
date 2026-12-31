@@ -155,6 +155,13 @@ class Validator implements ValidatorContract
     protected $inArrayValueGroups = [];
 
     /**
+     * The cached results of batched "exists" queries.
+     *
+     * @var array<string, array<int|string, bool>>
+     */
+    protected $existsResults = [];
+
+    /**
      * All of the registered "after" callbacks.
      *
      * @var array
@@ -216,6 +223,31 @@ class Validator implements ValidatorContract
      * @var array
      */
     public $replacers = [];
+
+    /**
+     * The validation rules that may precede a batched "exists" rule.
+     *
+     * @var string[]
+     */
+    protected $batchableRules = [
+        'Bail',
+        'Between',
+        'Distinct',
+        'Email',
+        'Integer',
+        'Lowercase',
+        'Max',
+        'Min',
+        'Nullable',
+        'Numeric',
+        'Regex',
+        'Required',
+        'Size',
+        'Sometimes',
+        'String',
+        'Ulid',
+        'Uuid',
+    ];
 
     /**
      * The validation rules that may be applied to files.
@@ -495,7 +527,7 @@ class Validator implements ValidatorContract
     {
         $this->messages = new MessageBag;
 
-        [$this->distinctValues, $this->distinctValueGroups, $this->inArrayValueGroups, $this->failedRules] = [[], [], [], []];
+        [$this->distinctValues, $this->distinctValueGroups, $this->inArrayValueGroups, $this->existsResults, $this->failedRules] = [[], [], [], [], []];
 
         // We'll spin through each rule, validating the attributes attached to that
         // rule. Any error messages will be added to the containers with each of

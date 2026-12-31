@@ -22,6 +22,7 @@ use Illuminate\Support\Collection;
 use Illuminate\Support\Exceptions\MathException;
 use Illuminate\Support\Facades\Date;
 use Illuminate\Support\Str;
+use Illuminate\Validation\DatabasePresenceVerifier;
 use Illuminate\Validation\FakeDnsGetRecordWrapper;
 use Illuminate\Validation\Rules\Exists;
 use Illuminate\Validation\Rules\Unique;
@@ -47,6 +48,8 @@ use function is_object;
 use function is_resource;
 use function is_scalar;
 use function is_string;
+use function serialize;
+use function spl_object_id;
 use function sprintf;
 use function strlen;
 
@@ -1427,9 +1430,148 @@ trait ValidatesAttributes
             return true;
         }
 
+        $exists = $this->existsInBatch($connection, $table, $column, $attribute, $value, $parameters);
+
+        if (! is_null($exists)) {
+            return $exists;
+        }
+
         return $this->getExistCount(
             $connection, $table, $column, $value, $parameters
         ) >= $expected;
+    }
+
+    /**
+     * Determine if a wildcard attribute's value exists by checking the values that follow it in the same query.
+     *
+     * @param  string|null  $connection
+     * @param  string  $table
+     * @param  string  $column
+     * @param  string  $attribute
+     * @param  mixed  $value
+     * @param  array<int, int|string>  $parameters
+     * @return bool|null
+     */
+    protected function existsInBatch($connection, $table, $column, $attribute, $value, $parameters)
+    {
+        $rule = $this->currentRule;
+
+        // Query callbacks may do anything to the query, so those are run for one value at a time.
+        if ((! is_string($value) && ! is_int($value)) ||
+            (! is_string($rule) && (! $rule instanceof Exists || $rule->queryCallbacks())) ||
+            ! isset($parameters[1]) || $parameters[1] === 'NULL' ||
+            $this->stopOnFirstFailure) {
+            return null;
+        }
+
+        $key = ($rule instanceof Exists ? spl_object_id($rule) : '').serialize($parameters);
+
+        if (isset($this->existsResults[$key][$value])) {
+            return $this->existsResults[$key][$value];
+        }
+
+        // Custom verifiers may decide for themselves how a single value is looked up.
+        if (is_null($this->presenceVerifier) ||
+            $this->presenceVerifier::class !== DatabasePresenceVerifier::class ||
+            is_null($previousRules = $this->getRulesToCheckBeforeBatching($attribute))) {
+            return null;
+        }
+
+        $values = $this->getValuesForExistsBatch($attribute, $previousRules, $this->existsResults[$key] ?? []);
+
+        if (count($values) < 2) {
+            return null;
+        }
+
+        $extra = $rule instanceof Exists
+            ? $rule->queryConditions()
+            : $this->getExtraConditions(array_values(array_slice($parameters, 2)));
+
+        $this->existsResults[$key] = ($this->existsResults[$key] ?? []) +
+            $this->getPresenceVerifier($connection)->getExistence($table, $column, $values, $extra);
+
+        return $this->existsResults[$key][$value];
+    }
+
+    /**
+     * Get the rules a value must pass before it may be included in a batched "exists" query.
+     *
+     * Null is returned when a previous rule can not safely be evaluated ahead of time.
+     *
+     * @param  string  $attribute
+     * @return array|null
+     */
+    protected function getRulesToCheckBeforeBatching($attribute)
+    {
+        $rules = [];
+
+        foreach ($this->rules[$attribute] ?? [] as $rule) {
+            if ($rule === $this->currentRule) {
+                return $rules;
+            }
+
+            [$rule, $parameters] = ValidationRuleParser::parse($rule);
+
+            if (! in_array($rule, $this->batchableRules, true)) {
+                return null;
+            }
+
+            // DNS and spoof checks are slow and do not affect whether a value is safe to query.
+            if ($rule === 'Email') {
+                $parameters = array_values(array_diff($parameters, ['dns', 'spoof']));
+
+                if (array_diff($parameters, ['rfc', 'strict', 'filter', 'filter_unicode'])) {
+                    return null;
+                }
+            }
+
+            $rules[] = [$rule, $parameters];
+        }
+
+        return null;
+    }
+
+    /**
+     * Get the unchecked values of the given wildcard attribute and the attributes that follow it.
+     *
+     * @param  string  $attribute
+     * @param  array  $previousRules
+     * @param  array  $checked
+     * @return array<int, int|string>
+     */
+    protected function getValuesForExistsBatch($attribute, $previousRules, $checked)
+    {
+        $attributes = $this->implicitAttributes[$this->getPrimaryAttribute($attribute)] ?? [];
+
+        if (($offset = array_search($attribute, $attributes, true)) === false) {
+            return [];
+        }
+
+        $values = [];
+
+        for ($i = $offset, $total = count($attributes); $i < $total && count($values) < 100; $i++) {
+            if (($this->rules[$attributes[$i]] ?? null) !== $this->rules[$attribute]) {
+                break;
+            }
+
+            $value = $this->getValue($attributes[$i]);
+
+            if ((! is_string($value) && ! is_int($value)) ||
+                trim((string) $value) === '' ||
+                isset($values[$value]) || isset($checked[$value])) {
+                continue;
+            }
+
+            foreach ($previousRules as [$rule, $parameters]) {
+                if (! $this->{"validate{$rule}"}($attributes[$i], $value, $parameters, $this)) {
+                    continue 2;
+                }
+            }
+
+            $values[$value] = true;
+        }
+
+        return array_keys($values);
     }
 
     /**

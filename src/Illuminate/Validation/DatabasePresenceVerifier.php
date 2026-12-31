@@ -77,6 +77,40 @@ class DatabasePresenceVerifier implements DatabasePresenceVerifierInterface
     }
 
     /**
+     * Determine which of the given values exist in a collection using a single query.
+     *
+     * The database compares each value on its own, so that its collation and type
+     * conversion rules apply to every value just as they do for a single lookup.
+     *
+     * @param  string  $collection
+     * @param  string  $column
+     * @param  array<int, int|string>  $values
+     * @return array<int|string, bool>
+     */
+    public function getExistence($collection, $column, array $values, array $extra = [])
+    {
+        $values = array_values($values);
+
+        $query = $this->db->connection($this->connection)->query()->useWritePdo();
+
+        foreach ($values as $index => $value) {
+            $exists = $this->table($collection)->selectRaw('1');
+
+            $exists->where($this->prepareColumn($exists, $column), '=', $this->prepareValue($value));
+
+            $this->addConditions($exists, $extra);
+
+            $query->selectRaw(
+                "case when exists ({$exists->toSql()}) then 1 else 0 end as result_{$index}", $exists->getBindings()
+            );
+        }
+
+        $results = array_values((array) $query->get()->first());
+
+        return array_combine($values, array_map(boolval(...), $results));
+    }
+
+    /**
      * Prepare a column for comparison with a string value.
      *
      * SQLite extracts JSON values with their JSON type, so a JSON number never
